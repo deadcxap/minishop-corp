@@ -109,7 +109,8 @@ async def test_live_members_and_immutable_selection_survive_new_service(host: Ho
     assert await web_service.resolve_user_ids(target) == [first_id, second_id]
     counts = await web_service.counts()
     assert counts[target] == 2 and counts[contract_target(first.id)] == 1
-    assert any(row.target == target for row in web_service.audiences())
+    catalog = [*web_service.audiences(), *await web_service.saved_audiences()]
+    assert any(row.target == target for row in catalog)
     # A worker has never discovered this target; it still resolves it from the DB.
     _, worker = services(host)
     assert not worker.catalog
@@ -138,7 +139,8 @@ async def test_deleted_contract_invalidates_entire_selection_without_blocking_de
     with pytest.raises(AudienceNotFoundError):
         await service.resolve_user_ids(target)
     assert (await service.counts())[target] is None
-    unavailable = next(row for row in service.audiences() if row.target == target)
+    catalog = [*service.audiences(), *await service.saved_audiences()]
+    unavailable = next(row for row in catalog if row.target == target)
     assert unavailable.available and unavailable.label_key == "minishop_corp_broadcast_unavailable"
     for unknown in (
         contract_target(uuid4()),

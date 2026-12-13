@@ -13,7 +13,7 @@ from .integration.migrations import Migration, migrations
 from .integration.views import view_policy
 from .integration.worker import run_operations, run_reconciliation_task
 
-__version__ = "1.1.3"
+__version__ = "1.1.4"
 
 
 class CorporatePlugin(Plugin):

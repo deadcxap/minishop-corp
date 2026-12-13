@@ -8,7 +8,7 @@ route, delivery queue or core table is modified.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from importlib import import_module
 from importlib.util import find_spec
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
@@ -47,6 +47,8 @@ class _AudienceExclusions(Protocol):
         self, session: AsyncSession, target: str | None = None
     ) -> dict[str, set[int]]: ...
 
+    async def user_exclusions(self, session: AsyncSession, user_id: int) -> set[str]: ...
+
 
 @runtime_checkable
 class _UserAudiences(Protocol):
@@ -62,14 +64,35 @@ class _PlatformAudiences(Protocol):
     async def counts(self, platforms: _PlatformGroups | None = None) -> dict[str, int | None]: ...
 
 
-async def _excluded_ids(session: AsyncSession, target: str | None = None) -> dict[str, set[int]]:
+@runtime_checkable
+class _ContentAudiences(_PlatformAudiences, Protocol):
+    """The audience service contract introduced by Minishop 3.9."""
+
+    async def platform_groups(
+        self, *, user_id: int | None = None, targets: tuple[str, ...] = ()
+    ) -> _PlatformGroups: ...
+
+    async def counts(
+        self, platforms: _PlatformGroups | None = None, *, local_only: bool = False
+    ) -> dict[str, int | None]: ...
+
+    async def saved_audiences(self) -> list[AudienceDefinition]: ...
+
+    async def validate_content_targets(self, targets: Sequence[str]) -> list[str]: ...
+
+    async def matching_content_targets(self, user_id: int, targets: set[str]) -> set[str]: ...
+
+
+def _audience_exclusions() -> _AudienceExclusions | None:
     # This native DAL first appears in 3.8.5. Only its absence is optional;
     # import/query failures must propagate rather than allow excluded recipients.
     module = "db.dal.broadcast_audience_dal"
-    if find_spec(module) is None:
-        return {}
-    dal = cast(_AudienceExclusions, import_module(module))
-    return await dal.excluded_ids_by_target(session, target)
+    return cast(_AudienceExclusions, import_module(module)) if find_spec(module) else None
+
+
+async def _excluded_ids(session: AsyncSession, target: str | None = None) -> dict[str, set[int]]:
+    dal = _audience_exclusions()
+    return {} if dal is None else await dal.excluded_ids_by_target(session, target)
 
 
 class CorporateAudienceService(AudienceSegmentationService):
@@ -81,6 +104,7 @@ class CorporateAudienceService(AudienceSegmentationService):
         )
         self.native = native
         self._platform_native = native if isinstance(native, _PlatformAudiences) else None
+        self._content_native = native if isinstance(native, _ContentAudiences) else None
         self.sessions = sessions
         self.catalog: list[AudienceDefinition] = []
 
@@ -106,7 +130,11 @@ class CorporateAudienceService(AudienceSegmentationService):
             return parse_target(normalized) is not None
         return self.native.is_target_available(target)
 
-    async def platform_groups(self, *, user_id: int | None = None) -> _PlatformGroups:
+    async def platform_groups(
+        self, *, user_id: int | None = None, targets: tuple[str, ...] = ()
+    ) -> _PlatformGroups:
+        if self._content_native is not None:
+            return await self._content_native.platform_groups(user_id=user_id, targets=targets)
         if self._platform_native is None:
             return {}
         try:
@@ -116,8 +144,8 @@ class CorporateAudienceService(AudienceSegmentationService):
                 # The native route reads the catalog immediately after this call, even if
                 # the panel inventory failed. Publish it after the last awaited I/O.
                 async with self.sessions() as session:
-                    targets = await self._corporate_targets(session)
-                self.catalog = [definition for definition, _ in targets.values()]
+                    corporate = await self._corporate_targets(session)
+                self.catalog = [definition for definition, _ in corporate.values()]
 
     def audiences(self, platforms: _PlatformGroups | None = None) -> list[AudienceDefinition]:
         native = (
@@ -126,6 +154,59 @@ class CorporateAudienceService(AudienceSegmentationService):
             else self._platform_native.audiences(platforms)
         )
         return [*native, *self.catalog]
+
+    async def saved_audiences(self) -> list[AudienceDefinition]:
+        if self._content_native is None:
+            return []
+        native = await self._content_native.saved_audiences()
+        # Local-only discovery skips device loading. Read the corporate catalog
+        # through the async discovery hook so a cold process can list it too.
+        async with self.sessions() as session:
+            corporate = await self._corporate_targets(session)
+        return [*native, *(definition for definition, _ in corporate.values())]
+
+    async def validate_content_targets(self, targets: Sequence[str]) -> list[str]:
+        if self._content_native is None:
+            raise NotImplementedError("Native content audiences require Minishop 3.9.0")
+        normalized = list(dict.fromkeys(target.strip().lower() for target in targets))
+        native = [target for target in normalized if not target.startswith(PREFIX)]
+        corporate = [target for target in normalized if target.startswith(PREFIX)]
+        await self._content_native.validate_content_targets(native)
+        if corporate:
+            async with self.sessions() as session:
+                for target in corporate:
+                    ids = await self._stored_contract_ids(session, target)
+                    if await session.scalar(self._contract_count(ids)) != len(set(ids)):
+                        raise AudienceNotFoundError(target)
+        return normalized
+
+    async def matching_content_targets(self, user_id: int, targets: set[str]) -> set[str]:
+        if self._content_native is None:
+            raise NotImplementedError("Native content audiences require Minishop 3.9.0")
+        native = {target for target in targets if not target.startswith(PREFIX)}
+        matched = await self._content_native.matching_content_targets(user_id, native)
+        corporate = targets - native
+        if not corporate:
+            return matched
+        dal = _audience_exclusions()
+        if dal is None:
+            raise RuntimeError("Native content audiences require the audience exclusions DAL")
+        async with self.sessions() as session:
+            excluded = await dal.user_exclusions(session, user_id)
+            for target in corporate - excluded:
+                try:
+                    ids = await self._stored_contract_ids(session, target)
+                except AudienceNotFoundError:
+                    # A published item can outlive a contract or selection.
+                    continue
+                # Check the whole selection and current membership in a single snapshot.
+                query = self._members(ids, set()).where(
+                    User.user_id == user_id,
+                    self._contract_count(ids).scalar_subquery() == len(set(ids)),
+                )
+                if await session.scalar(query) is not None:
+                    matched.add(target)
+        return matched
 
     async def user_audiences(self, user_id: int) -> list[str]:
         # The original instance owns native settings and registered providers.
@@ -176,38 +257,46 @@ class CorporateAudienceService(AudienceSegmentationService):
         normalized = target.strip().lower()
         if not normalized.startswith(PREFIX):
             return await self.native.resolve_user_ids(target)
-        parsed = parse_target(normalized)
-        if parsed is None:
-            raise AudienceNotFoundError(normalized)
-        prefix, identifier = parsed
         async with self.sessions() as session:
-            if prefix == CONTRACT_PREFIX:
-                ids = [identifier]
-            else:
-                selection = await session.get(BroadcastAudience, identifier)
-                if selection is None:
-                    raise AudienceNotFoundError(normalized)
-                ids = [UUID(value) for value in selection.contract_ids]
+            ids = await self._stored_contract_ids(session, normalized)
             # Keep selected contracts alive until the recipient query completes.
-            existing = list(
-                await session.scalars(
-                    select(Contract.id)
-                    .where(Contract.id.in_(ids))
-                    .order_by(Contract.id)
-                    .with_for_update(read=True)
-                )
+            existing = await session.scalars(
+                select(Contract.id)
+                .where(Contract.id.in_(ids))
+                .order_by(Contract.id)
+                .with_for_update(read=True)
             )
-            if not ids or set(existing) != set(ids):
+            if set(existing) != set(ids):
                 raise AudienceNotFoundError(normalized)
             excluded = await _excluded_ids(session, normalized)
             return list(await session.scalars(self._members(ids, excluded.get(normalized, set()))))
 
-    async def counts(self, platforms: _PlatformGroups | None = None) -> dict[str, int | None]:
-        counts = (
-            await self.native.counts()
-            if self._platform_native is None
-            else await self._platform_native.counts(platforms)
-        )
+    @staticmethod
+    def _contract_count(ids: list[UUID]) -> Select[tuple[int]]:
+        return select(func.count()).select_from(Contract).where(Contract.id.in_(ids))
+
+    @staticmethod
+    async def _stored_contract_ids(session: AsyncSession, target: str) -> list[UUID]:
+        parsed = parse_target(target)
+        if parsed is None:
+            raise AudienceNotFoundError(target)
+        prefix, identifier = parsed
+        if prefix == CONTRACT_PREFIX:
+            return [identifier]
+        selection = await session.get(BroadcastAudience, identifier)
+        if selection is None or not selection.contract_ids:
+            raise AudienceNotFoundError(target)
+        return [UUID(value) for value in selection.contract_ids]
+
+    async def counts(
+        self, platforms: _PlatformGroups | None = None, *, local_only: bool = False
+    ) -> dict[str, int | None]:
+        if self._content_native is not None:
+            counts = await self._content_native.counts(platforms, local_only=local_only)
+        elif self._platform_native is not None:
+            counts = await self._platform_native.counts(platforms)
+        else:
+            counts = await self.native.counts()
         async with self.sessions() as session:
             targets = await self._corporate_targets(session)
             excluded = await _excluded_ids(session)
@@ -236,7 +325,8 @@ class CorporateAudienceService(AudienceSegmentationService):
                 counts[target] = await count(target, identifiers) if identifiers else None
         # Publish only a complete catalog. An unavailable database never becomes
         # an empty audience or a fabricated zero count.
-        self.catalog = [definition for definition, _ in targets.values()]
+        if self._content_native is None:
+            self.catalog = [definition for definition, _ in targets.values()]
         return counts
 
     async def _corporate_targets(self, session: AsyncSession) -> _CorporateTargets:

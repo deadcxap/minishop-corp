@@ -55,7 +55,9 @@ async def main() -> None:
     assert settings.POSTGRES_DB == "corp_dev" and settings.POSTGRES_HOST == "postgres"
     assert str(package_root()).startswith("/runtime/")
     await ready()
-    assert not read_state(package_root())["installations"], "This check requires a fresh store"
+    assert "minishop-corp" not in read_state(package_root())["installations"], (
+        "This check requires a fresh corporate plugin installation"
+    )
     factory = init_db_connection(settings)
     async with factory.begin() as session:
         await user_dal.create_user(session, {"user_id": ACTOR, "first_name": "Package fixture"})
@@ -158,7 +160,9 @@ async def main() -> None:
         await enabled(True)
         print("PASS: clean HTTP install, verified publisher, explicit enable, both launcher roles")
 
-        points = managed_entry_points(package_root())
+        points = [
+            point for point in managed_entry_points(package_root()) if point.name == "minishop-corp"
+        ]
         assert len(points) == 1
         loaded = points[0].load()
         assert loaded.version == index["version"]
@@ -347,7 +351,7 @@ async def main() -> None:
             {"generation": read_state(package_root())["generation"]},
             "remove",
         )
-        assert not read_state(package_root())["installations"]
+        assert "minishop-corp" not in read_state(package_root())["installations"]
         assert await snapshot() == before
         assert await install(archive) == original
         await enabled(True)

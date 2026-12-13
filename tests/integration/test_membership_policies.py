@@ -22,7 +22,7 @@ async def test_departure_without_trial_disables_access_and_keeps_account(
         host.settings.TRIAL_ENABLED = False
     else:
         host.settings.TRIAL_DURATION_DAYS = 0
-    departure = adapter.prepare_departure(starts_at=datetime.now(UTC))
+    departure = await adapter.prepare_departure(host.session, USER_ID, starts_at=datetime.now(UTC))
     assert isinstance(departure, DisabledAccess)
     state = await adapter.disable_access(host.session, USER_ID, departure)
     assert state.subscription_id == corporate.subscription_id and not state.is_active
@@ -39,7 +39,9 @@ async def test_departure_without_trial_disables_access_and_keeps_account(
 
 
 async def test_enabled_trial_prepares_fixed_standard_window(host: Host) -> None:
-    departure = AccessAdapter(host.service).prepare_departure(starts_at=datetime.now(UTC))
+    departure = await AccessAdapter(host.service).prepare_departure(
+        host.session, USER_ID, starts_at=datetime.now(UTC)
+    )
     assert isinstance(departure, TrialAccess)
     assert (departure.ends_at - departure.starts_at).days == host.settings.TRIAL_DURATION_DAYS
 

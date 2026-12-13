@@ -314,10 +314,14 @@ class Memberships:
             pending.updated_at = datetime.now(UTC)
             self._audit(session, pending, "reconciliation_superseded")
             await session.flush()
-        window = self.access.prepare_departure(starts_at=now or datetime.now(UTC))
+        window = await self.access.prepare_departure(
+            session, member.user_id, starts_at=now or datetime.now(UTC)
+        )
         target: TrialTarget | DisabledTarget
         if isinstance(window, TrialAccess):
-            target = TrialTarget(starts_at=window.starts_at, ends_at=window.ends_at)
+            target = TrialTarget(
+                starts_at=window.starts_at, ends_at=window.ends_at, limits=window.limits
+            )
         else:
             target = DisabledTarget(ends_at=window.ends_at)
         member.generation += 1

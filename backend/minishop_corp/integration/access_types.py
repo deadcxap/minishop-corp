@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 def panel_time(value: datetime) -> datetime:
@@ -29,12 +29,21 @@ class PeriodAccess:
         object.__setattr__(self, "ends_at", panel_time(self.ends_at))
 
 
+class TrialLimits(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    regular_bytes: int = Field(ge=0)
+    premium_bytes: int = Field(ge=0)
+    devices: int | None = Field(ge=0)
+
+
 @dataclass(frozen=True)
 class TrialAccess:
     """Persist this window with the operation before attempting a departure."""
 
     starts_at: datetime
     ends_at: datetime
+    limits: TrialLimits | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "starts_at", panel_time(self.starts_at))

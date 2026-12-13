@@ -20,7 +20,7 @@ from .contracts import Contracts
 from .contracts_types import ContractError
 from .diagnostics import FieldValue, event, failure
 from .integration.access import AccessAdapter
-from .integration.access_types import AccessError, DisabledAccess
+from .integration.access_types import AccessError
 from .integration.contracts import ContractHost
 from .storage.invitations import settle_reservation
 from .storage.operations import DisabledTarget, OperationDraft, PeriodTarget, TrialTarget
@@ -155,9 +155,7 @@ class OperationWorker:
         elif isinstance(target, TrialTarget):
             # If trial was disabled after accepting departure, Q-02 still permits
             # leaving. Persist the fallback so a later setting change cannot grant it.
-            if isinstance(
-                self.access.prepare_departure(starts_at=target.starts_at), DisabledAccess
-            ):
+            if not self.access.trial_enabled:
                 target = DisabledTarget(ends_at=target.starts_at)
                 operation.target = target.model_dump(mode="json")
         await session.flush()

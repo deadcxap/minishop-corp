@@ -5,8 +5,12 @@ No method commits. A failed external confirmation is not a successful grant, and
 rollback cannot undo an HTTP write: retry the SAME persisted target after revalidation.
 """
 
+from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from importlib.util import find_spec
 from inspect import signature
+from typing import Protocol, cast
 
 from bot.plugins.spec import PluginContext
 from bot.services.panel_tariff_tags import (
@@ -20,6 +24,7 @@ from bot.services.subscription_service_impl.squad_overrides import (
     detect_panel_manual_internal_squads,
     normalize_panel_internal_squad_uuids,
 )
+from config.settings import Settings
 from config.tariffs_config import Tariff, default_currency_key_for_settings
 from db.dal import subscription_dal, tariff_dal, user_dal
 from db.dal import user_panel_squad_override_dal as squad_dal
@@ -38,11 +43,28 @@ from .access_types import (
     DisabledAccess,
     PeriodAccess,
     TrialAccess,
+    TrialLimits,
     panel_time,
 )
 from .billing import record_grant_opt_out, require_clear_billing
 
 SOURCE = "minishop-corp"
+TRIAL_TERMS_MODULE = "bot.services.trial_terms"
+
+
+class _AccountTrialTerms(Protocol):
+    days: int
+    traffic_gb: float
+    premium_gb: float
+    devices: int | None
+
+
+class _TrialWelcome(Protocol):
+    def welcome_premium_gb(self, settings: Settings) -> float: ...
+
+    async def eligible_trial_welcome(
+        self, session: AsyncSession, settings: Settings, user: User
+    ) -> bool: ...
 
 
 class AccessAdapter:
@@ -63,13 +85,39 @@ class AccessAdapter:
             starts_at, starts_at + timedelta(days=self.service.settings.TRIAL_DURATION_DAYS)
         )
 
-    def prepare_departure(self, *, starts_at: datetime) -> TrialAccess | DisabledAccess:
-        if (
-            not self.service.settings.TRIAL_ENABLED
-            or self.service.settings.TRIAL_DURATION_DAYS <= 0
-        ):
+    @property
+    def trial_enabled(self) -> bool:
+        settings = self.service.settings
+        return settings.TRIAL_ENABLED and settings.TRIAL_DURATION_DAYS > 0
+
+    async def prepare_departure(
+        self, session: AsyncSession, user_id: int, *, starts_at: datetime
+    ) -> TrialAccess | DisabledAccess:
+        """Resolve login-specific terms once, under the departure's account lock."""
+        if not self.trial_enabled:
             return DisabledAccess(starts_at)
-        return self.prepare_trial(starts_at=starts_at)
+        if find_spec(TRIAL_TERMS_MODULE) is None:
+            return self.prepare_trial(starts_at=starts_at)
+        user = await get_user_by_id(session, user_id)
+        if user is None:
+            raise AccessError(AccessFailure.USER_MISSING)
+        resolve_terms = cast(
+            Callable[[AsyncSession, Settings, User], Awaitable[_AccountTrialTerms]],
+            import_module(TRIAL_TERMS_MODULE).account_trial_terms,
+        )
+        terms = await resolve_terms(session, self.service.settings, user)
+        if terms.days <= 0:
+            return DisabledAccess(starts_at)
+        limits = TrialLimits(
+            regular_bytes=max(0, int(terms.traffic_gb * 1024**3)),
+            premium_bytes=(
+                max(0, int(terms.premium_gb * 1024**3))
+                if self.service._trial_premium_squad_uuids()
+                else 0
+            ),
+            devices=terms.devices,
+        )
+        return TrialAccess(starts_at, starts_at + timedelta(days=terms.days), limits)
 
     async def validate_join(self, session: AsyncSession, user_id: int) -> None:
         await self._lock_user(session, user_id)
@@ -453,6 +501,7 @@ class AccessAdapter:
             await self._push(state.panel_user_uuid, fields)
             # Native activation may consume a deferred welcome bonus. That is
             # accepted: departure still restores only the fixed standard trial.
+            await self._consume_trial_welcome_traffic(session, user, user_id)
             # Core 3.8.3's payment flag only skips captcha for this call. Reuse it
             # for the authorized corporate departure, without creating a payment,
             # changing shared settings or granting the account a captcha proof.
@@ -474,23 +523,35 @@ class AccessAdapter:
                 raise AccessError(AccessFailure.SUBSCRIPTION_MISSING)
             state = AccessState.model_validate(row)
         await record_grant_opt_out(session, row)
-        await subscription_dal.update_subscription(
-            session,
-            state.subscription_id,
-            {
-                "start_date": target.starts_at,
-                "end_date": target.ends_at,
-                "is_active": target.ends_at > datetime.now(UTC),
-                "status_from_panel": "TRIAL" if target.ends_at > datetime.now(UTC) else "EXPIRED",
-            },
-        )
+        active = target.ends_at > datetime.now(UTC)
+        trial_values: dict[str, object] = {
+            "start_date": target.starts_at,
+            "end_date": target.ends_at,
+            "is_active": active,
+            "status_from_panel": "TRIAL" if active else "EXPIRED",
+        }
+        devices = state.hwid_device_limit
+        if target.limits is not None:
+            # Activation reads current login settings. The operation retains the terms
+            # accepted before the first attempt, alongside any native carried traffic.
+            baseline = target.limits.regular_bytes
+            trial_values.update(
+                tier_baseline_bytes=baseline,
+                traffic_limit_bytes=baseline + state.regular_bonus_bytes if baseline else 0,
+                premium_baseline_bytes=target.limits.premium_bytes,
+            )
+            if target.limits.devices is not None:
+                # None means the host leaves device policy inherited. Zero is explicit.
+                devices = target.limits.devices
+                trial_values.update(hwid_device_limit=devices, hwid_device_limit_is_override=True)
+        await subscription_dal.update_subscription(session, state.subscription_id, trial_values)
         await self._synchronize(
             session,
             user,
             row,
             managed_squads=trial_squads,
             strategy=settings.TRIAL_TRAFFIC_STRATEGY,
-            devices=settings.TRIAL_HWID_DEVICE_LIMIT,
+            devices=devices,
             is_trial=True,
         )
         remember_subscription_tariff_managed_squad_uuids(row, trial_squads)
@@ -500,6 +561,22 @@ class AccessAdapter:
         )
         await session.flush()
         return AccessState.model_validate(row)
+
+    async def _consume_trial_welcome_traffic(
+        self, session: AsyncSession, user: User, user_id: int
+    ) -> None:
+        if find_spec("bot.services.referral_traffic") is None:
+            return
+        settings = self.service.settings
+        welcome = cast(_TrialWelcome, import_module("bot.services.referral_welcome_trial"))
+        if welcome.welcome_premium_gb(settings) and await welcome.eligible_trial_welcome(
+            session, settings, user
+        ):
+            # 3.9 queues an actual reward even with emit_event=False. Consume the
+            # eligible deferred reward with the trial, under the same rollback.
+            await user_dal.update_user(
+                session, user_id, {"referral_welcome_bonus_claimed_at": datetime.now(UTC)}
+            )
 
     async def disable_access(
         self, session: AsyncSession, user_id: int, target: DisabledAccess
@@ -669,8 +746,7 @@ class AccessAdapter:
         return tariff
 
     def _require_trial(self) -> None:
-        settings = self.service.settings
-        if not settings.TRIAL_ENABLED or settings.TRIAL_DURATION_DAYS <= 0:
+        if not self.trial_enabled:
             raise AccessError(AccessFailure.TRIAL_UNAVAILABLE)
 
     @staticmethod

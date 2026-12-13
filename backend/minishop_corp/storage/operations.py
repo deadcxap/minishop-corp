@@ -8,7 +8,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..contracts_types import AccountId, ContractError, Version
-from ..integration.access_types import DisabledAccess, PeriodAccess, TrialAccess
+from ..integration.access_types import DisabledAccess, PeriodAccess, TrialAccess, TrialLimits
 from .schema import Contract, Membership, Operation, OperationKind, Revision
 
 
@@ -35,6 +35,8 @@ class TrialTarget(BaseModel):
     kind: Literal["trial"] = "trial"
     starts_at: AwareDatetime
     ends_at: AwareDatetime
+    # Older operations stored the dates only and retain the original date window.
+    limits: TrialLimits | None = Field(default=None, exclude_if=lambda value: value is None)
 
     @model_validator(mode="after")
     def valid_window(self) -> "TrialTarget":
@@ -42,7 +44,7 @@ class TrialTarget(BaseModel):
         return self
 
     def access(self) -> TrialAccess:
-        return TrialAccess(self.starts_at, self.ends_at)
+        return TrialAccess(self.starts_at, self.ends_at, self.limits)
 
 
 class DisabledTarget(BaseModel):
