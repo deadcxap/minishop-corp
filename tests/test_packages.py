@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections.abc import AsyncIterator
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -248,13 +249,15 @@ async def test_repository_importer_finds_generated_package_from_repository_url(
     repo = "https://github.com/example/minishop-corp"
     api = "https://api.github.com/repos/example/minishop-corp"
     raw = "https://raw.githubusercontent.com/example/minishop-corp"
+    artifact_url = f"{raw}/{revision}/{index['artifact']}"
+    original = (project / index["artifact"]).read_bytes()
     responses = {
         api: b'{"default_branch":"main"}',
         f"{api}/commits/main": json.dumps({"sha": revision}).encode(),
         f"{api}/commits/{revision}": json.dumps({"sha": revision}).encode(),
         f"{raw}/{revision}/minishop-plugin.json": (project / "minishop-plugin.json").read_bytes(),
         f"{raw}/main/minishop-plugin.json": (project / "minishop-plugin.json").read_bytes(),
-        f"{raw}/{revision}/{index['artifact']}": (project / index["artifact"]).read_bytes(),
+        artifact_url: original,
     }
     requested: list[str] = []
 
@@ -265,22 +268,41 @@ async def test_repository_importer_finds_generated_package_from_repository_url(
         assert len(body) <= limit
         return body
 
-    monkeypatch.setattr(sources, "_download", download)
-    body, source = await sources.fetch_ready_package(repo, ref)
-    assert source["commit"] == revision
-    assert source["requested_ref"] == ref
-    assert source["artifact"] == index["artifact"]
-    assert inspect_archive(project / "store", body).digest == index["sha256"]
-    assert f"{raw}/{revision}/{index['artifact']}" in requested
+    async def download_chunks(session: ClientSession, url: str, limit: int) -> AsyncIterator[bytes]:
+        data = await download(session, url, limit)
+        for offset in range(0, len(data), 1024):
+            yield data[offset : offset + 1024]
+
+    # Minishop 3.9 streams directly to a destination file. Earlier hosts return the ZIP.
+    streaming = hasattr(sources, "_download_chunks")
+    if streaming:
+        monkeypatch.setattr(sources, "_download_chunks", download_chunks)
+    else:
+        monkeypatch.setattr(sources, "_download", download)
+
+    async def fetch(filename: str, commit: str = "") -> tuple[bytes, dict[str, str]]:
+        if streaming:
+            destination = project / filename
+            metadata = await sources.fetch_ready_package(repo, destination, ref, commit=commit)
+            return destination.read_bytes(), metadata
+        return await sources.fetch_ready_package(repo, ref, commit=commit)
+
     # Confirmation pins the previewed commit; later update checks need only the index.
-    pinned_body, pinned_source = await sources.fetch_ready_package(repo, ref, commit=revision)
-    assert pinned_body == body and pinned_source["commit"] == revision
+    for filename, pin in (("preview.zip", ""), ("confirmed.zip", revision)):
+        body, source = await fetch(filename, pin)
+        assert body == original
+        assert source["commit"] == revision
+        assert source["requested_ref"] == ref
+        assert source["artifact"] == index["artifact"]
+        assert inspect_archive(project / "store", body).digest == index["sha256"]
+    assert requested.count(artifact_url) == 2
     digest, release = await sources.check_ready_package_release(repo, ref)
+    assert requested.count(artifact_url) == 2
     assert digest == index["sha256"]
     assert release == tuple(int(part) for part in index["version"].split("."))
-    responses[f"{raw}/{revision}/{index['artifact']}"] = body + b"tampered"
+    responses[artifact_url] = original + b"tampered"
     with pytest.raises(PluginPackageError, match="repository_artifact_hash_mismatch"):
-        await sources.fetch_ready_package(repo, ref)
+        await fetch("tampered.zip")
 
 
 def test_repository_build_preserves_published_version_until_version_is_bumped(
