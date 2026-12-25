@@ -168,8 +168,12 @@ export class MembersPanel extends Panel {
     profile.append(id);
     const status = el("div", undefined, "corp-member-status");
     const progress = row.operation?.state === "succeeded" ? null : row.operation;
+    if (row.subscription_suspended) status.append(el("span", this.t("subscription_suspended"), "corp-pill corp-status-warning"));
     if (row.state !== "active") status.append(el("span", this.t(`state_${row.state}`), "corp-pill"));
     if (progress && progress.state !== row.state) status.append(el("small", this.t(`state_${progress.state}`)));
+    if (this.scope === "admin" && row.state === "active" && row.platega_autopay) {
+      status.append(el("span", this.t("platega_autopay"), "corp-pill corp-status-warning"));
+    }
     if (status.childElementCount) profile.append(status);
     if (progress?.error_code) profile.append(el("small", translate(this.language, "minishop_corp_operation_failed")));
     identity.append(this.renderAvatar(row), profile); participant.append(identity); entry.append(participant);

@@ -1,4 +1,4 @@
-import { choice, nullable, number, object, string } from "./api";
+import { boolean, choice, nullable, number, object, string } from "./api";
 import type { CorporateMember, MemberAvatar, MemberStatistics, OperationInfo, Statistic } from "./members";
 export type { OperationInfo } from "./members";
 
@@ -20,6 +20,8 @@ export function member(value: unknown): CorporateMember {
   const statistics: MemberStatistics = { traffic_used_bytes: statistic(s.traffic_used_bytes),
     traffic_limit_bytes: statistic(s.traffic_limit_bytes), device_count: statistic(s.device_count), device_limit: statistic(s.device_limit) };
   return { id: string(v.id), state: choice(v.state, ["pending", "active", "leaving", "left", "excluded", "failed", "deleted"]),
+    subscription_suspended: v.subscription_suspended === undefined ? false : boolean(v.subscription_suspended),
+    platega_autopay: v.platega_autopay === undefined ? null : boolean(v.platega_autopay),
     joined_at: nullable(v.joined_at, string), profile: { ...account(p), telegram_url: nullable(p.telegram_url, string) },
     statistics, avatar_path: nullable(v.avatar_path, string), operation: nullable(v.operation, operation) };
 }

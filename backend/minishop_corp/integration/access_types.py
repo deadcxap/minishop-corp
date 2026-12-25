@@ -68,6 +68,7 @@ class AccessFailure(StrEnum):
     RENEWAL_POLICY_REQUIRED = "minishop_corp_renewal_policy_required"
     PAYMENT_PENDING = "minishop_corp_payment_pending"
     FLEXIBLE_LIMITS_UNSUPPORTED = "minishop_corp_flexible_limits_unsupported"
+    SUBSCRIPTION_SUSPENDED = "minishop_corp_subscription_suspended"
     SUBSCRIPTION_MISSING = "minishop_corp_subscription_missing"
 
 
@@ -89,6 +90,7 @@ class AccessState(BaseModel):
     start_date: datetime | None
     end_date: datetime
     is_active: bool
+    suspended_at: datetime | None = None
     provider: str | None
     tariff_key: str | None
     auto_renew_enabled: bool

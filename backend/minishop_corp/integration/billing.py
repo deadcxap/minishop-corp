@@ -10,12 +10,13 @@ from importlib.util import find_spec
 from db.dal import (
     auto_renew_dal,
     payment_dal,
+    platega_dal,
     rollypay_dal,
     subscription_dal,
     tribute_dal,
     wata_subscription_dal,
 )
-from db.models import AutoRenewCycle, Payment, Subscription
+from db.models import AutoRenewCycle, Payment, PlategaSubscription, Subscription
 from sqlalchemy import ColumnExpressionArgument, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import Exists
@@ -44,6 +45,22 @@ async def record_grant_opt_out(session: AsyncSession, row: Subscription) -> None
     # A false flag with consent version zero still qualifies for funded grant renewal.
     if await subscription_dal.set_auto_renew(session, subscription_id, False) is None:
         raise AccessError(AccessFailure.SUBSCRIPTION_MISSING)
+
+
+async def live_platega_user_ids(session: AsyncSession, user_ids: list[int]) -> set[int]:
+    """Use Minishop's live statuses in one read for an authorized admin page."""
+    if not user_ids:
+        return set()
+    return set(
+        await session.scalars(
+            select(PlategaSubscription.user_id)
+            .where(
+                PlategaSubscription.user_id.in_(user_ids),
+                PlategaSubscription.status.in_(platega_dal.LIVE_STATUSES),
+            )
+            .distinct()
+        )
+    )
 
 
 async def _has_live_provider_mandate(session: AsyncSession, user_id: int) -> bool:
@@ -80,7 +97,8 @@ async def require_clear_billing(session: AsyncSession, user_id: int) -> None:
         if row is not None and AccessState.model_validate(row).auto_renew_enabled:
             raise AccessError(AccessFailure.RENEWAL_POLICY_REQUIRED)
     if (
-        await rollypay_dal.list_live_for_user(session, user_id)
+        await platega_dal.user_has_live_subscription(session, user_id)
+        or await rollypay_dal.list_live_for_user(session, user_id)
         or await wata_subscription_dal.list_live_for_user(session, user_id)
         or await tribute_dal.get_other_active_shop_order_uuid(session, user_id=user_id)
         or await tribute_dal.get_other_active_creator_subscription_id(session, user_id=user_id)

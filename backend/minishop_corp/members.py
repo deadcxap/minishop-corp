@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from .contracts import Contracts
 from .contracts_types import ContractError, ContractPage
+from .integration.billing import live_platega_user_ids
 from .integration.contracts import ContractHost
 from .integration.member_avatar import MemberAvatars
 from .integration.member_data import MemberData
@@ -105,6 +106,13 @@ class Members:
                 .order_by(Membership.id)
             )
         )
+        autopay = (
+            set()
+            if manager
+            else await live_platega_user_ids(
+                session, [row.user_id for row in current if row.state == "active"]
+            )
+        )
         last_operations = (
             select(
                 Operation.id,
@@ -138,6 +146,10 @@ class Members:
                 MemberInfo(
                     id=row.id,
                     state=row.state,
+                    subscription_suspended=row.state != "pending" and source.subscription_suspended,
+                    platega_autopay=(
+                        row.user_id in autopay if not manager and row.state == "active" else None
+                    ),
                     joined_at=row.joined_at,
                     profile=source.profile.public(),
                     statistics=stats[row.id],

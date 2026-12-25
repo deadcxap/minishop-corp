@@ -128,6 +128,23 @@ test("member view treats missing metrics as unknown, escapes profiles and confir
   assert.ok(api.calls.every((row) => row.method !== "DELETE"));
 });
 
+test("the member row shows a pause and active Platega autopay, then clears both on refresh", async (context) => {
+  const { api, target, click, open, view } = setup(context);
+  Object.assign(api.members[0], { subscription_suspended: true, platega_autopay: true });
+  Object.assign(api.members[1], { state: "pending", platega_autopay: true });
+  await open(); await click("Members");
+  const row = () => target.querySelector(`[data-member="${MEMBER_ID}"]`);
+  assert.match(row().textContent, /Suspended/);
+  assert.match(row().textContent, /Platega SBP autopay is enabled/);
+  assert.doesNotMatch(target.querySelector(`[data-member="${api.members[1].id}"]`).textContent, /Platega/);
+  admin.updateView(view, { currentLang: "ru" });
+  assert.match(row().textContent, /Приостановлена/);
+  assert.match(row().textContent, /Включён автоплатёж Platega СБП/);
+  Object.assign(api.members[0], { subscription_suspended: false, platega_autopay: false });
+  await click("Обновить", target.querySelector("#corp-panel-members"));
+  assert.doesNotMatch(row().textContent, /Приостановлена|Platega/);
+});
+
 test("unmount aborts requests and scoped DOM cleanup preserves host siblings", async (context) => {
   const { target, view, signals, click, open } = setup(context);
   const aside = document.createElement("aside"); target.append(aside); await open(); await click("Synchronization");

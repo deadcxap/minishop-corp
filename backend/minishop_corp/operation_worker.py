@@ -159,6 +159,7 @@ class OperationWorker:
                 target = DisabledTarget(ends_at=target.starts_at)
                 operation.target = target.model_dump(mode="json")
         await session.flush()
+        paused = False
         async with AsyncSession(
             bind=await session.connection(),
             expire_on_commit=False,
@@ -170,9 +171,10 @@ class OperationWorker:
                         await self.access.validate_join(effects, operation.user_id)
                         await self.access.assign_period(effects, operation.user_id, target.access())
                     else:
-                        await self.access.reconcile_period(
+                        state = await self.access.reconcile_period(
                             effects, operation.user_id, target.access()
                         )
+                        paused = state.suspended_at is not None
                 elif isinstance(target, TrialTarget):
                     await self.access.grant_trial(effects, operation.user_id, target.access())
                 else:
@@ -211,6 +213,10 @@ class OperationWorker:
                     invitation_id=member.invitation_id,
                     operation_id=operation.id,
                 )
+        elif paused:
+            # The pause was verified, but a new tariff or date is still pending.
+            member.scheduled_version = operation.contract_version
+            member.last_reconciled_at = instant
         elif operation.kind == "reconcile":
             mark_reconciled(member, operation.contract_version, instant)
         else:
@@ -223,7 +229,11 @@ class OperationWorker:
                 actor_user_id=operation.actor_user_id,
                 membership_id=member.id,
                 operation_id=operation.id,
-                action="membership_" + operation.kind + "_succeeded",
+                action=(
+                    "membership_reconcile_suspended"
+                    if paused
+                    else "membership_" + operation.kind + "_succeeded"
+                ),
                 details={
                     "contract_version": operation.contract_version,
                     "access_kind": target.kind,

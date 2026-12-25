@@ -54,7 +54,7 @@
 .minishop-corp.corp-workspace .corp-meta { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; color: var(--corp-muted); font-size: 12px; }
 .minishop-corp.corp-workspace .corp-pill { display: inline-flex; align-items: center; padding: 2px 8px; border-color: var(--corp-border); background: var(--corp-surface-2); color: var(--corp-muted); font-size: 11px; font-weight: 600; line-height: 16px; }
 .minishop-corp.corp-workspace .corp-status-active { color: var(--success-text, #26835c); background: var(--success-soft, #26835c10); border-color: var(--success-border, #26835c30); }
-.minishop-corp.corp-workspace .corp-status-expired { color: var(--warning-text, var(--corp-muted)); background: var(--warning-soft, var(--corp-surface-2)); border-color: var(--warning-border, var(--corp-border)); }
+.minishop-corp.corp-workspace :is(.corp-status-expired, .corp-status-warning) { color: var(--warning-text, var(--corp-muted)); background: var(--warning-soft, var(--corp-surface-2)); border-color: var(--warning-border, var(--corp-border)); }
 .minishop-corp.corp-workspace .corp-contract-list { border: 1px solid var(--corp-border); border-radius: 8px; overflow: hidden; }
 .minishop-corp.corp-workspace .corp-contract { grid-template-columns: minmax(0, 1.5fr) minmax(0, 1.2fr) auto auto; gap: 16px; padding: 14px; }
 .minishop-corp.corp-workspace .corp-contract + .corp-contract { border-top: 1px solid var(--corp-border); }

@@ -25,6 +25,8 @@ export interface OperationInfo {
 export interface CorporateMember {
   id: string;
   state: "pending" | "active" | "leaving" | "left" | "excluded" | "failed" | "deleted";
+  subscription_suspended: boolean;
+  platega_autopay: boolean | null;
   joined_at: string | null;
   profile: {
     user_id: number;

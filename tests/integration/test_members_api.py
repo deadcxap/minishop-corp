@@ -15,7 +15,8 @@ from bot.app.web.context import BOT, SESSION_FACTORY, SETTINGS, SUBSCRIPTION_SER
 from bot.app.web.webapp.assets import _csrf_protection_middleware
 from bot.plugins.spec import WEB_SCOPE_WEBAPP, PluginContext
 from bot.services.account_roles import grant_role, revoke_role
-from db.dal import user_dal
+from db.dal import platega_dal, subscription_dal, user_dal
+from db.models import Subscription
 from minishop_corp import plugin
 from minishop_corp.contracts import Contracts, terms_of
 from minishop_corp.contracts_types import UpdateContract
@@ -31,6 +32,7 @@ from .conftest import USER_ID, Host
 from .telegram import PNG, Telegram
 from .test_contracts import ADMIN_PATH, MANAGER, MEMBER, OTHER, USER_PATH, authorization
 from .test_memberships import execute, invitation
+from .test_platega_billing import mandate
 
 pytestmark = pytest.mark.asyncio(loop_scope="session")
 
@@ -147,6 +149,62 @@ async def test_paginated_profiles_statistics_and_pending_operations_are_allowlis
         paths(empty.offer.contract_id)[1], headers=authorization(host, MANAGER)
     )
     assert (await reply.json())["members"] == []
+
+
+@pytest.mark.skipif(not hasattr(Subscription, "suspended_at"), reason="No subscription pauses")
+@pytest.mark.parametrize("active", [True, False])
+async def test_member_pause_precedes_panel_state_and_keeps_membership(
+    client: TestClient, host: Host, active: bool
+) -> None:
+    contract_id, _ = await enroll(host, (MEMBER, OTHER))
+    subscription = await subscription_dal.get_latest_subscription_by_user_id(host.session, MEMBER)
+    assert subscription is not None
+    await subscription_dal.update_subscription(
+        host.session,
+        subscription.subscription_id,
+        {"suspended_at": datetime.now(UTC), "is_active": active},
+    )
+    admin, manager = paths(contract_id)
+    for path, actor in ((admin, USER_ID), (manager, MANAGER)):
+        response = await client.get(path, headers=authorization(host, actor))
+        assert response.status == 200, await response.text()
+        rows = {row["profile"]["user_id"]: row for row in (await response.json())["members"]}
+        assert rows[MEMBER]["subscription_suspended"] is True
+        assert rows[OTHER]["subscription_suspended"] is False
+        assert rows[MEMBER]["state"] == "active"
+        assert "suspended_at" not in rows[MEMBER]
+    await subscription_dal.update_subscription(
+        host.session, subscription.subscription_id, {"suspended_at": None, "is_active": True}
+    )
+    response = await client.get(manager, headers=authorization(host, MANAGER))
+    assert all(not row["subscription_suspended"] for row in (await response.json())["members"])
+
+
+@pytest.mark.parametrize("status", ["active", "past_due"])
+async def test_platega_diagnostic_is_tied_to_active_members_and_admin_scope(
+    client: TestClient, host: Host, status: str
+) -> None:
+    contract_id, members = await enroll(host, (MEMBER, OTHER))
+    live = await mandate(host, status, MEMBER)
+    await mandate(host, "cancelled", OTHER)
+    admin, manager = paths(contract_id)
+    response = await client.get(admin, headers=authorization(host))
+    assert response.status == 200, await response.text()
+    rows = {row["profile"]["user_id"]: row for row in (await response.json())["members"]}
+    assert rows[MEMBER]["platega_autopay"] is True and rows[OTHER]["platega_autopay"] is False
+    assert live.platega_subscription_id not in str(rows)
+    response = await client.get(manager, headers=authorization(host, MANAGER))
+    assert response.status == 200 and "platega" not in (await response.text()).lower()
+    await platega_dal.mark_status(host.session, live, "cancelled")
+    response = await client.get(admin, headers=authorization(host))
+    assert all(not row["platega_autopay"] for row in (await response.json())["members"])
+    await mandate(host, status, MEMBER)
+    await Memberships(ContractHost(host.service)).depart(
+        host.session, MEMBER, members[0], DepartMembership(request_id=uuid4())
+    )
+    response = await client.get(admin, headers=authorization(host))
+    rows = {row["profile"]["user_id"]: row for row in (await response.json())["members"]}
+    assert rows[MEMBER]["state"] == "leaving" and "platega_autopay" not in rows[MEMBER]
 
 
 @pytest.mark.parametrize("suffix", ["", "/avatar"])

@@ -47,6 +47,7 @@ from .access_types import (
     panel_time,
 )
 from .billing import record_grant_opt_out, require_clear_billing
+from .suspension import preserve_pause, suspended_id
 
 SOURCE = "minishop-corp"
 TRIAL_TERMS_MODULE = "bot.services.trial_terms"
@@ -128,7 +129,10 @@ class AccessAdapter:
         self, session: AsyncSession, user_id: int, target: PeriodAccess
     ) -> AccessState:
         """Read both sides under the account lock; only repair confirmed differences."""
-        user = await self._lock_user(session, user_id)
+        user = await self._lock_user(session, user_id, allow_pause=True)
+        if (paused := suspended_id(user)) is not None:
+            suspended = await preserve_pause(session, self.service, user, paused)
+            return AccessState.model_validate(suspended)
         row = await self._current(session, user_id)
         await self._require_resolved_renewal(session, row)
         await self._require_supported_quotas(session, row)
@@ -408,16 +412,32 @@ class AccessAdapter:
             "premium_is_limited": premium_limited,
         }
 
+    async def _departure_subscription(
+        self, session: AsyncSession, user_id: int
+    ) -> tuple[User, Subscription]:
+        user = await self._lock_user(session, user_id, allow_pause=True)
+        paused = suspended_id(user)
+        if paused is None:
+            row = await self._current(session, user_id)
+            if row is None:
+                raise AccessError(AccessFailure.SUBSCRIPTION_MISSING)
+        else:
+            row = await preserve_pause(session, self.service, user, paused, replacing_source=SOURCE)
+        await self._require_resolved_renewal(session, row)
+        await self._require_supported_quotas(session, row)
+        if paused is not None:
+            # The replacement owns the same savepoint. Native resume would
+            # first re-enable the old period and compensate the paused days.
+            await subscription_dal.update_subscription(
+                session, paused, {"suspended_at": None, "suspension_end_date": None}
+            )
+        return user, row
+
     async def grant_trial(
         self, session: AsyncSession, user_id: int, target: TrialAccess
     ) -> AccessState:
         self._require_trial()
-        user = await self._lock_user(session, user_id)
-        row = await self._current(session, user_id)
-        if row is None:
-            raise AccessError(AccessFailure.SUBSCRIPTION_MISSING)
-        await self._require_resolved_renewal(session, row)
-        await self._require_supported_quotas(session, row)
+        user, row = await self._departure_subscription(session, user_id)
         state = AccessState.model_validate(row)
         repeated = (
             state.provider == "trial"
@@ -518,9 +538,10 @@ class AccessAdapter:
             if not result or result.get("activated") is not True:
                 raise AccessError(AccessFailure.PANEL_UNCONFIRMED)
             # The native activation may roll back on failure; never continue after that.
-            row = await self._current(session, user_id)
-            if row is None:
+            activated = await self._current(session, user_id)
+            if activated is None:
                 raise AccessError(AccessFailure.SUBSCRIPTION_MISSING)
+            row = activated
             state = AccessState.model_validate(row)
         await record_grant_opt_out(session, row)
         active = target.ends_at > datetime.now(UTC)
@@ -582,12 +603,7 @@ class AccessAdapter:
         self, session: AsyncSession, user_id: int, target: DisabledAccess
     ) -> AccessState:
         """Q-02: remove corporate entitlements without creating a trial or a payment."""
-        user = await self._lock_user(session, user_id)
-        row = await self._current(session, user_id)
-        if row is None:
-            raise AccessError(AccessFailure.SUBSCRIPTION_MISSING)
-        await self._require_resolved_renewal(session, row)
-        await self._require_supported_quotas(session, row)
+        user, row = await self._departure_subscription(session, user_id)
         state = AccessState.model_validate(row)
         previous = self._managed_squads(row)
         defaults = list(self.service.settings.parsed_user_squad_uuids or [])
@@ -730,10 +746,17 @@ class AccessAdapter:
             await session.refresh(row)
         return row
 
-    async def _lock_user(self, session: AsyncSession, user_id: int) -> User:
-        user = await user_dal.lock_user_by_id(session, user_id)
+    async def _lock_user(
+        self, session: AsyncSession, user_id: int, *, allow_pause: bool = False
+    ) -> User:
+        options: dict[str, bool] = {}
+        if hasattr(User, "suspended_subscription_id"):
+            options["with_suspension"] = True
+        user = await user_dal.lock_user_by_id(session, user_id, **options)
         if user is None:
             raise AccessError(AccessFailure.USER_MISSING)
+        if not allow_pause and suspended_id(user) is not None:
+            raise AccessError(AccessFailure.SUBSCRIPTION_SUSPENDED)
         return user
 
     def _period_tariff(self, key: str) -> Tariff:

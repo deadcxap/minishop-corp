@@ -13,7 +13,7 @@ from weakref import WeakKeyDictionary
 from bot.services.subscription_service import SubscriptionService
 from db.models import Subscription, User, UserTelegramAvatar
 from pydantic import AliasChoices, AliasPath, BaseModel, ConfigDict, Field, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, literal, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from ..member_types import MemberProfile, MemberStatistics, Nonnegative, Statistic
@@ -84,6 +84,7 @@ class MemberSource:
     profile: ProfileRecord
     subscription: StoredSubscription | None
     has_avatar: bool
+    subscription_suspended: bool = False
 
 
 def snapshot(value: object, reference: str) -> PanelStatistics | None:
@@ -148,10 +149,15 @@ class MemberData:
         # history. A grouped read returns at most one row per requested account. If
         # several subscriptions share its canonical panel identity, use native cache
         # refresh instead of guessing that the longest historical subscription is current.
+        # A pause can be recorded before the panel confirms deactivation.
+        # Older hosts have no suspension column.
+        suspended_at = getattr(Subscription, "suspended_at", None)
+        pauses = func.count(suspended_at) if suspended_at is not None else literal(0)
         rows = await session.execute(
             select(
                 Subscription.user_id,
                 func.count().label("rows"),
+                pauses.label("pauses"),
                 func.max(Subscription.traffic_used_bytes).label("traffic_used_bytes"),
                 func.max(Subscription.traffic_limit_bytes).label("traffic_limit_bytes"),
                 func.max(Subscription.hwid_device_limit).label("hwid_device_limit"),
@@ -162,7 +168,10 @@ class MemberData:
             .group_by(Subscription.user_id)
         )
         subscriptions = {}
+        suspended: set[int] = set()
         for row in rows.mappings():
+            if row["pauses"]:
+                suspended.add(row["user_id"])
             if row["rows"] != 1:
                 continue
             try:
@@ -171,7 +180,12 @@ class MemberData:
                 # A malformed stored counter must not break other members' statistics.
                 continue
         return {
-            identifier: MemberSource(profile, subscriptions.get(identifier), identifier in avatars)
+            identifier: MemberSource(
+                profile,
+                subscriptions.get(identifier),
+                identifier in avatars,
+                subscription_suspended=identifier in suspended,
+            )
             for identifier, profile in profiles.items()
         }
 

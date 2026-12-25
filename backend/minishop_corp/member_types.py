@@ -47,6 +47,8 @@ class MemberInfo(BaseModel):
     model_config = ConfigDict(frozen=True)
     id: UUID
     state: MembershipState
+    subscription_suspended: bool
+    platega_autopay: bool | None = Field(default=None, exclude_if=lambda value: value is None)
     joined_at: datetime | None
     profile: MemberProfile
     statistics: MemberStatistics

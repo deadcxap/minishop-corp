@@ -176,6 +176,19 @@ test("lost departure response retries the same UUID and shows no trial before co
   assert.doesNotMatch(target.textContent, /standard trial was granted/); api.complete(); await tick(6000);
   assert.match(target.textContent, /standard trial was granted/);
 });
+test("a manager sees a suspended member without admin billing diagnostics", async (t) => {
+  const { api, target, click, view, props } = setup(t, "corporate-manager", undefined, (data) => {
+    data.manager = true;
+    Object.assign(data.base.members[0], { subscription_suspended: true, platega_autopay: true });
+  });
+  await flush(); await click(api.base.contracts[0].name);
+  assert.match(target.textContent, /Suspended/);
+  assert.doesNotMatch(target.textContent, /Platega|Active member/);
+  customer.updateView(view, { ...props, language: "ru" });
+  assert.match(target.textContent, /Приостановлена/);
+  assert.doesNotMatch(target.textContent, /Platega|Подключён/);
+});
+
 test("manager rotation recovers a lost response without minting a second code", async (t) => {
   const { api, target, click, copy } = setup(t, "corporate-manager"); api.manager = true; api.seedCode(); await flush(); await click("Refresh");
   await click(api.base.contracts[0].name); await click("Invitations"); api.loseNextWrite = true;

@@ -11,6 +11,7 @@ class Panel:
     def __init__(self) -> None:
         self.users: dict[str, dict[str, object]] = {}
         self.requests: list[tuple[str, str]] = []
+        self.user_updates: list[dict[str, object]] = []
         self.fail_updates = False
         self.echo_without_saving = False
         self.lose_update_response = False
@@ -105,6 +106,19 @@ class Panel:
             elif identifier in self.users:
                 return web.json_response({"response": self.users[identifier]})
             return web.json_response({"message": "Not found"}, status=404)
+        if (
+            method == "POST"
+            and path.startswith("users/")
+            and path.endswith(("/actions/disable", "/actions/enable"))
+        ):
+            _, identifier, section, action = path.split("/")
+            assert section == "actions" and identifier in self.users
+            if self.fail_updates:
+                return web.json_response({"message": "Unavailable"}, status=503)
+            profile = self.users[identifier]
+            profile["status"] = "ACTIVE" if action == "enable" else "DISABLED"
+            self.user_updates.append(deepcopy(profile))
+            return web.json_response({"response": profile})
         if path == "users" and method in {"POST", "PATCH"}:
             body = await request.json()
             assert isinstance(body, dict)
@@ -143,6 +157,7 @@ class Panel:
             user = {**self.users[identifier], **body}
             if not self.echo_without_saving:
                 self.users[identifier] = deepcopy(user)
+                self.user_updates.append(deepcopy(user))
                 if body.get("tag") == "TRIAL":
                     self.trial_applied = True
             if self.lose_update_response:

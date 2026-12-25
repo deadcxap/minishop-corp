@@ -50,6 +50,12 @@ export async function adminCases(browser) {
     assert.equal(await tab("members").getAttribute("aria-selected"), "true");
     await page.getByRole("table", { name: t("members"), exact: true }).locator("img").waitFor(); await snap("members");
     assert.equal(await page.locator('.corp-member .corp-pill').count(), 0);
+    Object.assign(api.members[0], { subscription_suspended: true, platega_autopay: true });
+    await button("refresh", page.locator("#corp-panel-members")).click();
+    const paused = page.locator(`[data-member="${api.members[0].id}"]`);
+    await paused.getByText(t("subscription_suspended"), { exact: true }).waitFor();
+    await paused.getByText(t("platega_autopay"), { exact: true }).waitFor();
+    await snap("paused-member");
     assert.equal(await button("exclude").first().getAttribute("title"), t("exclude"));
     assert.equal(await page.locator(".corp-member script").count(), 0);
     assert.match(await page.locator(".corp-member").last().innerText(), language === "ru" ? /Нет данных/ : /No data/);

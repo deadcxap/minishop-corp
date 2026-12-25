@@ -11,9 +11,9 @@ from .integration.admin_users import with_admin_users
 from .integration.broadcasts import setup_broadcast_web, setup_broadcasts
 from .integration.migrations import Migration, migrations
 from .integration.views import view_policy
-from .integration.worker import run_operations, run_reconciliation_task
+from .integration.worker import run_operations, run_reconciliation_task, setup_resume_listener
 
-__version__ = "1.1.4"
+__version__ = "1.1.5"
 
 
 class CorporatePlugin(Plugin):
@@ -24,6 +24,7 @@ class CorporatePlugin(Plugin):
 
     def setup(self, ctx: PluginContext) -> None:
         setup_broadcasts(ctx)
+        setup_resume_listener(ctx)
 
     def migrations(self) -> list[Migration]:
         return migrations()

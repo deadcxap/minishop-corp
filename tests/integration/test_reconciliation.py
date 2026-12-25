@@ -1,4 +1,5 @@
 from datetime import UTC, datetime, timedelta
+from importlib.util import find_spec
 from uuid import UUID, uuid4
 
 import pytest
@@ -363,3 +364,51 @@ async def test_progress_and_errors_are_scoped_and_one_failure_does_not_undo_othe
     for identifier in repairs:
         assert await execute(host, identifier)
     assert (await progress())["confirmed"] == 2
+
+
+@pytest.mark.skipif(
+    find_spec("bot.services.offline_payments") is None, reason="Core has no offline payments"
+)
+@pytest.mark.parametrize("days", [None, 7])
+async def test_offline_payment_survives_return_to_absolute_contract_date(
+    host: Host, days: int | None
+) -> None:
+    from bot.services.account_roles import grant_role
+    from bot.services.offline_payments import record_offline_payment
+    from db.dal import user_dal
+
+    _, member_id = await joined(host)
+    await user_dal.create_user(host.session, {"user_id": OTHER})
+    await grant_role(host.session, OTHER, "admin", source="corp_test")
+    adapter = AccessAdapter(host.service)
+    before = await adapter.read(host.session, USER_ID)
+    assert before is not None and before.provider == "admin"
+    result = await record_offline_payment(
+        host.session,
+        subscription_service=host.service,
+        actor_id=OTHER,
+        user_id=USER_ID,
+        amount=100,
+        currency="RUB",
+        method="cash",
+        paid_at=datetime.now(UTC),
+        note="",
+        period_days=days,
+        tariff_key=None,
+        idempotency_key=str(uuid4()),
+        notify_user=False,
+    )
+    await host.session.commit()
+    paid = await adapter.read(host.session, USER_ID)
+    assert paid is not None and paid.provider == "offline"
+    assert paid.end_date == before.end_date + timedelta(days=days or 0)
+    assert await execute(host, await due(host, member_id))
+    restored = await adapter.read(host.session, USER_ID)
+    assert restored is not None and restored.provider == "admin"
+    assert restored.end_date == before.end_date
+    panel = host.panel.users[restored.panel_user_uuid]
+    assert datetime.fromisoformat(str(panel["expireAt"])) == before.end_date
+    payment = await payment_dal.get_payment_by_db_id(
+        host.session, result.payment.payment_id, fresh=True
+    )
+    assert payment is not None and payment.provider == "offline" and payment.status == "succeeded"
